@@ -6,13 +6,13 @@ ACS-VMamba segments paired remote sensing images. Each encoder stage runs a Self
 
 S1 and S2 use MLFM. S3 and S4 apply adaptive cross-incidence hypergraph enhancement (ACIH) before MLFM. The decoder uses RHDB in D1 and D2 and three residual CNN blocks per stage in D3 and D4. See [model.py](model.py) for the complete architecture.
 
-## Reported test results
+## Datasets
 
-| Dataset | Input pair | Classes | mIoU | mF1 | OA |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Dongying | RGB + SAR | 5 | 96.65% | 98.28% | 98.71% |
-| RS-RGB-T | RGB + thermal | 9 | 68.09% | 79.10% | 92.78% |
-| BJRoad | RGB + GPS | 2 | 78.11% | 86.83% | 94.42% |
+| Dataset | Input pair | Classes | Data access |
+| --- | --- | ---: | --- |
+| Dongying | RGB + SAR | 5 | [DDHRNet dataset](https://github.com/XD-MG/DDHRNet#code) |
+| RS-RGB-T | RGB + thermal | 9 | [Kust4K on Figshare](https://doi.org/10.6084/m9.figshare.29476610.v3) |
+| BJRoad | RGB + GPS | 2 | [Augmented dataset from CMIPNet](https://github.com/lcy80366872/CMIPNet#2-datasets) |
 
 ## Installation
 
