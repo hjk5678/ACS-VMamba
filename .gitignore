@@ -6,6 +6,12 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+# Local VMamba operator build products (keep the source and upstream provenance)
+/kernels/selective_scan/build/
+/kernels/selective_scan/dist/
+/kernels/selective_scan/*.egg-info/
+/kernels/selective_scan/*.so
+
 # Virtual environments
 .venv/
 venv/
@@ -19,6 +25,15 @@ Thumbs.db
 
 # Temporary local artifacts
 /tmp/
+/.codex-build/
+
+# Local experiment configurations and dataset files
+/configs/
+/data/
+
+# Local project notes
+/AGENTS.md
+/BASELINE.md
 
 # Training outputs and model artifacts
 checkpoints/

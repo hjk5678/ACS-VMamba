@@ -25,6 +25,7 @@ from data import build_datasets
 from losses import build_segmentation_loss
 from metrics import SegmentationConfusionMatrix
 from model import DualModalMambaUNet
+from project_paths import resolve_config_paths
 from utils import (
     append_jsonl,
     build_adamw_parameter_groups,
@@ -43,7 +44,7 @@ from utils import (
 from utils.numerics import SafeOptimizerStep, require_finite, finite_named, raise_if_bad
 
 
-LOGGER = logging.getLogger("ACMMamba.train")
+LOGGER = logging.getLogger("ACS-VMamba.train")
 
 
 class DistributedEvalSampler(Sampler[int]):
@@ -96,9 +97,9 @@ def configure_logging(log_dir: Path, main_process: bool) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train ACMMamba on a paired dataset.")
+    parser = argparse.ArgumentParser(description="Train ACS-VMamba on a paired dataset.")
     parser.add_argument(
-        "--config", type=Path, default=Path("configs/train_shandong.yaml")
+        "--config", type=Path, required=True
     )
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument(
@@ -116,7 +117,7 @@ def load_config(path: Path) -> Dict[str, object]:
         config = yaml.safe_load(stream)
     if not isinstance(config, dict):
         raise ValueError("The YAML root must be a mapping.")
-    return config
+    return resolve_config_paths(config)
 
 
 def create_data_loaders(
@@ -443,9 +444,8 @@ def main() -> None:
         )
     distributed, rank, local_rank, world_size, device = initialize_distributed()
     main_process = rank == 0
-    legacy_output_dir = Path(config.get("output_dir", "outputs/acmmamba_shandong"))
-    log_dir = Path(config.get("log_dir", legacy_output_dir))
-    checkpoint_dir = Path(config.get("checkpoint_dir", legacy_output_dir))
+    log_dir = Path(config["log_dir"])
+    checkpoint_dir = Path(config["checkpoint_dir"])
     checkpoint_prefix = str(config.get("checkpoint_prefix", "")).strip()
     if checkpoint_prefix and Path(checkpoint_prefix).name != checkpoint_prefix:
         raise ValueError("checkpoint_prefix must be a filename prefix, not a path.")
@@ -460,7 +460,7 @@ def main() -> None:
     configure_logging(log_dir, main_process)
     try:
         if device.type != "cuda":
-            raise RuntimeError("Full ACMMamba training requires a CUDA device.")
+            raise RuntimeError("Full ACS-VMamba training requires a CUDA device.")
         seed_everything(int(config["seed"]), rank)
         torch.backends.cudnn.benchmark = bool(config["train"].get("cudnn_benchmark", True))
         torch.set_float32_matmul_precision("high")
@@ -537,6 +537,7 @@ def main() -> None:
 
         writer = SummaryWriter(log_dir / "tensorboard") if main_process else None
         parameter_count = sum(parameter.numel() for parameter in model.parameters())
+        raw_model = model.module if distributed else model
         LOGGER.info(
             "device=%s world_size=%d parameters=%s train=%d val=%d "
             "batch_per_gpu=%d accum=%d fusion=%s stage_modes=%s decoder=%s cross_mode=%s depths=%s cross_frequency=%s",
@@ -547,35 +548,33 @@ def main() -> None:
             len(val_loader.dataset),
             int(config["data"]["batch_size"]),
             accumulation_steps,
-            str(config["model"].get("fusion_mode", "mlfm")),
-            "-".join(
-                str(mode)
-                for mode in config["model"].get(
-                    "stage_modes", ("self", "cross", "self", "cross")
-                )
-            ),
-            str(config["model"].get("decoder_type", "unet")),
-            str(config["model"].get("cross_mode", "hard")),
-            tuple(config["model"].get("depths", (1, 1, 1, 1))),
-            str(config["model"].get("cross_frequency", "every_block")),
+            "/".join(type(f).__name__ for f in raw_model.encoder.fusions),
+            "-".join(raw_model.encoder.stage_modes),
+            raw_model.decoder.decoder_type,
+            raw_model.encoder.cross_mode,
+            raw_model.encoder.depths,
+            raw_model.encoder.cross_frequency,
         )
         if main_process:
-            raw_model = model.module if distributed else model
             LOGGER.info("numerical guards enabled: scaler=%.9g min_scale=%.9g max_consecutive_skips=%d; non-finite forward/validation aborts",
                         scaler.get_scale(), step_guard.min_scale, step_guard.max_consecutive_skips)
             LOGGER.info("encoder block routing: %s", [stage.block_modes for stage in raw_model.encoder.stages])
-            if raw_model.encoder.fusion_mode == "mlfm_hg":
-                LOGGER.info("MLFM pre-fusion HG: independent A/B, one HGConv each, stages=1,2,3,4 options=%s", config["model"].get("mlfm_hg_options", {}))
+            cross_labels = raw_model.encoder.soft_cross_weight_labels()
+            if cross_labels:
+                LOGGER.info("soft-cross directions: %s; total coefficients=%d",
+                            cross_labels, sum(len(labels) for labels in cross_labels.values()))
             if raw_model.decoder.decoder_type == "rhdb":
                 LOGGER.info("RHDB stages (deep first)=%s options=%s", raw_model.decoder.hypergraph_stages, config["model"].get("rhdb_options", {}))
-            if raw_model.decoder.mscan_stages:
-                LOGGER.info("MSCAN stages (deep first)=%s options=%s", raw_model.decoder.mscan_stages, config["model"].get("mscan_options", {}))
-            LOGGER.info("decoder upsampling=%s options=%s (segmentation-head resize unchanged)", raw_model.decoder.upsample_mode, config["model"].get("sapa_options", {}))
+            LOGGER.info("decoder upsampling=%s (segmentation-head resize unchanged)", raw_model.decoder.upsample_mode)
 
         epochs = int(train_config["epochs"])
         for epoch in range(start_epoch, epochs):
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
+
+            epoch_encoder = (model.module if distributed else model).encoder
+            topology_start_weights = epoch_encoder.cross_incidence_weights()
+            epoch_encoder.reset_cross_incidence_statistics()
 
             train_result = train_one_epoch(
                 model=model,
@@ -595,6 +594,8 @@ def main() -> None:
                 step_guard=step_guard,
             )
 
+            # All ranks collect training-only statistics before any validation.
+            topology_statistics = epoch_encoder.collect_cross_incidence_statistics(distributed)
             should_validate = (
                 (epoch + 1) % int(train_config.get("val_interval", 1)) == 0
                 or epoch + 1 == epochs
@@ -630,24 +631,42 @@ def main() -> None:
                 cross_weights = unwrapped_model.encoder.soft_cross_weights()
                 if cross_weights:
                     record["soft_cross_weights"] = cross_weights
+                    cross_labels = unwrapped_model.encoder.soft_cross_weight_labels()
+                    record["soft_cross_weight_labels"] = cross_labels
                     for block_name, values in cross_weights.items():
                         LOGGER.info(
-                            "soft_cross epoch=%d %s A3=%.6f A4=%.6f B3=%.6f B4=%.6f",
-                            epoch + 1, block_name, *values,
+                            "soft_cross epoch=%d %s %s",
+                            epoch + 1, block_name,
+                            " ".join(f"{label}={value:.12f}" for label, value in zip(cross_labels[block_name], values)),
                         )
                         if writer is not None:
-                            for direction, value in zip(("A3", "A4", "B3", "B4"), values):
+                            for direction, value in zip(cross_labels[block_name], values):
                                 writer.add_scalar(
                                     f"soft_cross/{block_name}/{direction}", value, epoch + 1
                                 )
-                fusion_gammas = unwrapped_model.encoder.hypergraph_fusion_weights()
-                if fusion_gammas:
-                    record["mlfm_hg_gammas"] = fusion_gammas
-                    for stage_name, values in fusion_gammas.items():
-                        LOGGER.info("mlfm_hg epoch=%d %s gamma_A=%.8f gamma_B=%.8f", epoch + 1, stage_name, *values)
+                topology_weights = unwrapped_model.encoder.cross_incidence_weights()
+                if topology_weights:
+                    topology_prefix = "cross_incidence"
+                    record[f'{topology_prefix}_weights'] = topology_weights
+                    record[f'{topology_prefix}_version'] = unwrapped_model.encoder.cross_hypergraph_version
+                    record[f'{topology_prefix}_topology'] = topology_statistics
+                    record[f'{topology_prefix}_epoch_delta'] = {}
+                    for stage_name, values in topology_weights.items():
+                        changes = {key: value - topology_start_weights[stage_name][key]
+                                   for key, value in values.items()}
+                        record[f'{topology_prefix}_epoch_delta'][stage_name] = changes
+                        LOGGER.info(f'{topology_prefix} epoch=%d %s %s', epoch + 1, stage_name,
+                                    ' '.join(f'{key}={value:.12f}' for key, value in values.items()))
+                        LOGGER.info(f'{topology_prefix}_delta epoch=%d %s %s', epoch + 1, stage_name,
+                                    ' '.join(f'{key}={value:+.9e}' for key, value in changes.items()))
+                        LOGGER.info(f'{topology_prefix}_topology epoch=%d %s %s', epoch + 1, stage_name,
+                                    ' '.join(f'{key}={value:.9g}' for key, value in topology_statistics[stage_name].items()))
                         if writer is not None:
-                            for modality, value in zip(("A", "B"), values):
-                                writer.add_scalar(f"mlfm_hg/{stage_name}/gamma_{modality}", value, epoch + 1)
+                            for key, value in values.items():
+                                writer.add_scalar(f'{topology_prefix}/{stage_name}/{key}', value, epoch + 1)
+                                writer.add_scalar(f'{topology_prefix}_delta/{stage_name}/{key}', changes[key], epoch + 1)
+                            for key, value in topology_statistics[stage_name].items():
+                                writer.add_scalar(f'{topology_prefix}_topology/{stage_name}/{key}', value, epoch + 1)
                 hg_gammas = unwrapped_model.decoder.hypergraph_gammas()
                 if hg_gammas:
                     record["hypergraph_gammas"] = hg_gammas

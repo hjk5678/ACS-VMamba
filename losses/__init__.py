@@ -1,7 +1,6 @@
 """Segmentation loss package."""
 
 from .segmentation_loss import (
-    SHANDONG_CLASS_FREQUENCIES,
     CombinedSegmentationLoss,
     MulticlassDiceLoss,
     build_segmentation_loss,
@@ -9,7 +8,6 @@ from .segmentation_loss import (
 )
 
 __all__ = [
-    "SHANDONG_CLASS_FREQUENCIES",
     "CombinedSegmentationLoss",
     "MulticlassDiceLoss",
     "build_segmentation_loss",

@@ -1,4 +1,4 @@
-"""Complete dual-modal Self-Cross-Self-Cross VMamba U-Net."""
+"""ACS-VMamba dual-source segmentation model."""
 
 from __future__ import annotations
 
@@ -20,10 +20,8 @@ class DualModalMambaUNet(nn.Module):
         in_channels_b: int = 1,
         num_classes: int = 5,
         dims: Sequence[int] = (96, 192, 384, 768),
-        depths: Sequence[int] = (1, 1, 1, 1),
+        depths: Sequence[int] = (2, 2, 2, 2),
         d_state: int = 16,
-        as6_expand: float = 1.0,
-        history_offsets: Sequence[int] = (1, 4, 16, 64),
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
         decoder_dropout: float = 0.1,
@@ -31,16 +29,18 @@ class DualModalMambaUNet(nn.Module):
         drop_path_rate: float = 0.2,
         scan_backend: str | None = None,
         fusion_mode: str = "mlfm",
-        stage_modes: Sequence[str] = ("self", "cross", "self", "cross"),
-        decoder_type: str = "unet",
-        cross_mode: str = "hard",
+        stage_modes: Sequence[str] = ("cross",) * 4,
+        decoder_type: str = "rhdb",
+        cross_mode: str = "soft",
         soft_cross_init: float = 0.5,
-        cross_frequency: str = "every_block",
+        cross_frequency: str = "once_per_stage",
         rhdb_options: dict | None = None,
-        mscan_options: dict | None = None,
         upsample_mode: str = "bilinear",
-        sapa_options: dict | None = None,
-        mlfm_hg_options: dict | None = None,
+        soft_cross_all_paths: bool = True,
+        cross_incidence_options: dict | None = None,
+        encoder_type: str = "cross_vss",
+        use_adaptor_s: bool = True,
+        cross_position: str = "last",
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
@@ -50,8 +50,6 @@ class DualModalMambaUNet(nn.Module):
             dims=dims,
             depths=depths,
             d_state=d_state,
-            as6_expand=as6_expand,
-            history_offsets=history_offsets,
             mlp_ratio=mlp_ratio,
             dropout=dropout,
             drop_path_rate=drop_path_rate,
@@ -61,7 +59,11 @@ class DualModalMambaUNet(nn.Module):
             cross_mode=cross_mode,
             soft_cross_init=soft_cross_init,
             cross_frequency=cross_frequency,
-            mlfm_hg_options=mlfm_hg_options,
+            soft_cross_all_paths=soft_cross_all_paths,
+            cross_incidence_options=cross_incidence_options,
+            encoder_type=encoder_type,
+            use_adaptor_s=use_adaptor_s,
+            cross_position=cross_position,
         )
         self.decoder = UNetDecoder(
             encoder_channels=dims,
@@ -70,9 +72,7 @@ class DualModalMambaUNet(nn.Module):
             blocks_per_stage=decoder_blocks_per_stage,
             decoder_type=decoder_type,
             rhdb_options=rhdb_options,
-            mscan_options=mscan_options,
             upsample_mode=upsample_mode,
-            sapa_options=sapa_options,
         )
 
     def forward(
@@ -92,6 +92,7 @@ class DualModalMambaUNet(nn.Module):
             return {
                 "logits": logits,
                 "fused": fused,
+                "skips": fused,
                 "modal": modal,
                 "decoder": decoder_features,
             }
@@ -100,7 +101,8 @@ class DualModalMambaUNet(nn.Module):
         return self.decoder(fused, output_size)
 
 
-# Project-friendly alias.
+ACSVMamba = DualModalMambaUNet
+# Keep the original public import for existing training scripts.
 ACMMamba = DualModalMambaUNet
 
 

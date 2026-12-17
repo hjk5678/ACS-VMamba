@@ -1,4 +1,4 @@
-"""Losses for five-class multimodal remote-sensing segmentation."""
+"""Losses for multimodal remote-sensing segmentation."""
 
 from __future__ import annotations
 
@@ -7,16 +7,6 @@ from typing import Dict, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-
-# Pixel frequencies measured over all valid pixels in the Shandong GT set.
-SHANDONG_CLASS_FREQUENCIES = (
-    0.2169974384,
-    0.2045685843,
-    0.0863595045,
-    0.3627266184,
-    0.1293478544,
-)
 
 
 def class_weights_from_frequencies(
@@ -204,11 +194,9 @@ def build_segmentation_loss(
     """Build the default loss used by this project."""
     class_weights = None
     if use_dataset_class_weights:
-        frequencies = (
-            SHANDONG_CLASS_FREQUENCIES
-            if class_frequencies is None
-            else tuple(float(value) for value in class_frequencies)
-        )
+        if class_frequencies is None:
+            raise ValueError("Provide class_frequencies in the dataset configuration.")
+        frequencies = tuple(float(value) for value in class_frequencies)
         if num_classes != len(frequencies):
             raise ValueError(
                 f"Expected {num_classes} class frequencies, got {len(frequencies)}."

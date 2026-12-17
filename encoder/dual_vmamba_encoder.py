@@ -7,66 +7,68 @@ from typing import Dict, List, Sequence, Tuple
 import torch
 import torch.nn as nn
 
-from .cross_mamba import DualScanStage
 from .layers import PatchEmbed, PatchMerging
-from .mlfm import FUSION_MODES, build_fusion
+from .mlfm import MLFM
+from .cross_incidence_mlfm import CrossIncidenceMLFM
+from .cross_vss import DualVSSBlock
+
+
+class DualScanStage(nn.Module):
+    """One independent Self block followed by one four-direction Cross block."""
+
+    def __init__(self, channels, rates, **options):
+        super().__init__()
+        self.block_modes = ("self", "cross")
+        self.blocks = nn.ModuleList([
+            DualVSSBlock(channels, mode, drop_path=rate, **options)
+            for mode, rate in zip(self.block_modes, rates)
+        ])
+
+    def forward(self, feature_a, feature_b):
+        for block in self.blocks:
+            feature_a, feature_b = block(feature_a, feature_b)
+        return feature_a, feature_b
 
 
 class DualModalVMambaEncoder(nn.Module):
-    """Independent A/B branches with Self-Cross-Self-Cross interaction.
-
-    Stage 3 receives Stage 2's updated outputs, so prior cross-modal information
-    remains present even though Stage 3 introduces no new exchanged paths.
-    """
-
-    STAGE_MODES = ("self", "cross", "self", "cross")
-
     def __init__(
         self,
         in_channels_a: int = 3,
         in_channels_b: int = 1,
         dims: Sequence[int] = (96, 192, 384, 768),
-        depths: Sequence[int] = (1, 1, 1, 1),
+        depths: Sequence[int] = (2, 2, 2, 2),
         d_state: int = 16,
-        as6_expand: float = 1.0,
-        history_offsets: Sequence[int] = (1, 4, 16, 64),
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
         drop_path_rate: float = 0.2,
         scan_backend: str | None = None,
         fusion_mode: str = "mlfm",
-        stage_modes: Sequence[str] = STAGE_MODES,
-        cross_mode: str = "hard",
+        stage_modes: Sequence[str] = ("cross",) * 4,
+        cross_mode: str = "soft",
         soft_cross_init: float = 0.5,
-        cross_frequency: str = "every_block",
-        mlfm_hg_options: dict | None = None,
+        cross_frequency: str = "once_per_stage",
+        soft_cross_all_paths: bool = True,
+        cross_incidence_options: dict | None = None,
+        encoder_type: str = "cross_vss",
+        use_adaptor_s: bool = True,
+        cross_position: str = "last",
     ) -> None:
         super().__init__()
-        if len(dims) != 4 or len(depths) != 4:
-            raise ValueError("The encoder requires exactly four dims and four depths.")
-        self.dims = tuple(int(dim) for dim in dims)
+        self.dims = tuple(dims)
+        self.depths = tuple(depths)
+        self.stage_modes = tuple(stage_modes)
+        if len(self.dims) != 4 or self.depths != (2, 2, 2, 2):
+            raise ValueError("ACS-VMamba requires four stages of two VSS blocks each.")
+        if (encoder_type != "cross_vss" or not use_adaptor_s or scan_backend is not None
+                or self.stage_modes != ("cross",) * 4 or cross_mode != "soft"
+                or cross_position != "last" or cross_frequency != "once_per_stage"
+                or not soft_cross_all_paths or fusion_mode != "mlfm"):
+            raise ValueError("Expected Self -> Cross with Adaptor-S, automatic scan and MLFM.")
+        self.encoder_type = encoder_type
         self.cross_mode = cross_mode
         self.cross_frequency = cross_frequency
-        self.depths = tuple(int(depth) for depth in depths)
-        self.stage_modes = tuple(str(mode).lower().strip() for mode in stage_modes)
-        if len(self.stage_modes) != 4:
-            raise ValueError(
-                f"The encoder requires exactly four stage modes, got "
-                f"{self.stage_modes}."
-            )
-        invalid_modes = tuple(
-            mode for mode in self.stage_modes if mode not in {"self", "cross"}
-        )
-        if invalid_modes:
-            raise ValueError(
-                f"Unsupported stage modes {invalid_modes}; each mode must be "
-                "'self' or 'cross'."
-            )
-        self.fusion_mode = str(fusion_mode).lower().strip()
-        if self.fusion_mode not in FUSION_MODES:
-            raise ValueError(
-                f"Unknown fusion_mode {fusion_mode!r}; expected one of {FUSION_MODES}."
-            )
+        self.fusion_mode = fusion_mode
+        self.cross_hypergraph_version = "Scheme A v1"
 
         self.patch_embed_a = PatchEmbed(in_channels_a, self.dims[0])
         self.patch_embed_b = PatchEmbed(in_channels_b, self.dims[0])
@@ -80,47 +82,46 @@ class DualModalVMambaEncoder(nn.Module):
         total_depth = sum(self.depths)
         drop_path_rates = torch.linspace(0, drop_path_rate, total_depth).tolist()
         self.stages = nn.ModuleList()
-        offset = 0
-        for channels, depth, mode in zip(
-            self.dims, self.depths, self.stage_modes
-        ):
-            rates = drop_path_rates[offset : offset + depth]
-            offset += depth
-            self.stages.append(
-                DualScanStage(
-                    channels=channels,
-                    depth=depth,
-                    mode=mode,
-                    drop_path_rates=rates,
-                    d_state=d_state,
-                    as6_expand=as6_expand,
-                    history_offsets=history_offsets,
-                    mlp_ratio=mlp_ratio,
-                    dropout=dropout,
-                    scan_backend=scan_backend,
-                    cross_mode=cross_mode,
-                    soft_cross_init=soft_cross_init,
-                    cross_frequency=cross_frequency,
-                )
-            )
+        for index, channels in enumerate(self.dims):
+            self.stages.append(DualScanStage(
+                channels, drop_path_rates[2 * index:2 * index + 2],
+                d_state=d_state, mlp_ratio=mlp_ratio, dropout=dropout,
+                use_adaptor_s=use_adaptor_s, soft_cross_init=soft_cross_init,
+            ))
 
-        self.fusions = nn.ModuleList(
-            [
-                build_fusion(self.fusion_mode, channels, channels, channels, mlfm_hg_options)
-                for channels in self.dims
-            ]
-        )
+        options = dict(cross_incidence_options or {})
+        if tuple(options.pop("stages", (3, 4))) != (3, 4):
+            raise ValueError("ACIH is applied to stages 3 and 4.")
+        options.setdefault("hidden_dim", 64)
+        # Preserve the baseline initialization order for seeded training runs.
+        self.fusions = nn.ModuleList([MLFM(c, c, c) for c in self.dims])
+        for index in (2, 3):
+            c = self.dims[index]
+            self.fusions[index] = CrossIncidenceMLFM(c, c, c, **options)
 
-    def hypergraph_fusion_weights(self) -> Dict[str, List[float]]:
-        """Detached independent [gamma_A, gamma_B] for HG-MLFM stages."""
-        return {
-            f"stage{index}": torch.stack((fusion.hypergraph_a.gamma, fusion.hypergraph_b.gamma)).detach().cpu().tolist()
-            for index, fusion in enumerate(self.fusions, 1)
-            if hasattr(fusion, "hypergraph_a")
-        }
+    def cross_incidence_weights(self) -> Dict[str, Dict[str, float]]:
+        result = {}
+        for index, fusion in enumerate(self.fusions, 1):
+            if hasattr(fusion, 'cross_incidence'):
+                hg = fusion.cross_incidence
+                a, b = hg.topology_weights()
+                result[f'stage{index}'] = {
+                    name: float(value.detach().cpu()) for name, value in
+                    (('a', a), ('b', b), ('gamma_A', hg.gamma_a), ('gamma_B', hg.gamma_b),
+                     ('logit_a', hg.logit_a), ('logit_b', hg.logit_b))}
+        return result
+
+    def reset_cross_incidence_statistics(self):
+        for fusion in self.fusions:
+            if hasattr(fusion, 'cross_incidence'):
+                fusion.cross_incidence.reset_topology_statistics()
+
+    def collect_cross_incidence_statistics(self, distributed=False):
+        return {f'stage{index}': fusion.cross_incidence.collect_topology_statistics(distributed)
+                for index, fusion in enumerate(self.fusions, 1) if hasattr(fusion, 'cross_incidence')}
 
     def soft_cross_weights(self) -> Dict[str, List[float]]:
-        """Detached exchange fractions in [A3, A4, B3, B4] order per block."""
+        """Detached exchange fractions; labels provided by soft_cross_weight_labels."""
         weights = {}
         for stage_index, stage in enumerate(self.stages, 1):
             for block_index, block in enumerate(stage.blocks, 1):
@@ -129,6 +130,18 @@ class DualModalVMambaEncoder(nn.Module):
                         (block.cross_logits_a, block.cross_logits_b)
                     ).detach().sigmoid().cpu().tolist()
         return weights
+
+    def soft_cross_weight_labels(self) -> Dict[str, List[str]]:
+        """Match soft_cross_weights order: destination A first, then B."""
+        return {
+            f"stage{stage_index}.block{block_index}": [
+                f"{branch}{direction}"
+                for branch in ("A", "B") for direction in block.soft_cross_directions
+            ]
+            for stage_index, stage in enumerate(self.stages, 1)
+            for block_index, block in enumerate(stage.blocks, 1)
+            if hasattr(block, "cross_logits_a")
+        }
 
     def forward(
         self,

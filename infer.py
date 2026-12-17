@@ -1,4 +1,4 @@
-"""Evaluate ACMMamba checkpoints and export semantic-segmentation predictions."""
+"""Evaluate ACS-VMamba checkpoints and export semantic-segmentation predictions."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import logging
 import math
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -23,10 +24,11 @@ from data import PairedRemoteSensingDataset
 from losses import build_segmentation_loss
 from metrics import SegmentationConfusionMatrix
 from model import DualModalMambaUNet
+from project_paths import get_project_root, resolve_config_paths
 from utils.numerics import require_finite
 
 
-LOGGER = logging.getLogger("ACMMamba.infer")
+LOGGER = logging.getLogger("ACS-VMamba.infer")
 
 # The first five entries preserve the palette used by the original datasets.
 # Additional entries make the default visualization work for larger label sets.
@@ -53,12 +55,12 @@ IGNORE_COLOR = (255, 255, 255)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run ACMMamba inference on a configured dataset split."
+        description="Run ACS-VMamba inference on a configured dataset split."
     )
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("configs/train_xian_cloud.yaml"),
+        required=True,
     )
     parser.add_argument(
         "--checkpoint",
@@ -71,7 +73,7 @@ def parse_args() -> argparse.Namespace:
         "--output-dir",
         type=Path,
         default=None,
-        help="Defaults to results/<checkpoint-prefix>/<split>.",
+        help="Defaults to outputs/images/<dataset>/<split>_<timestamp>.",
     )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch-size", type=int, default=1)
@@ -104,7 +106,7 @@ def load_config(path: Path) -> dict[str, Any]:
         config = yaml.safe_load(stream)
     if not isinstance(config, dict):
         raise ValueError("The YAML root must be a mapping.")
-    return config
+    return resolve_config_paths(config)
 
 
 def resolve_checkpoint(config: Mapping[str, Any], requested: Path | None) -> Path:
@@ -121,8 +123,12 @@ def resolve_output_dir(
 ) -> Path:
     if requested is not None:
         return requested
-    experiment = str(config.get("checkpoint_prefix", "acmmamba")).strip() or "acmmamba"
-    return Path("results") / experiment / split
+    prefix = str(config.get("checkpoint_prefix", "")).lower()
+    dataset = next((short for key, short in (("korea_no_cloud", "dongying"),
+                   ("kust4k", "rs-rgb-t"), ("bjroad", "bjroad")) if prefix.startswith(key)),
+                   "other")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return get_project_root() / "outputs" / "images" / dataset / f"{split}_{stamp}"
 
 
 def configure_logging(output_dir: Path) -> None:
@@ -257,11 +263,19 @@ def colorize_mask(
     mask: np.ndarray,
     class_colors: Sequence[Sequence[int]] = CLASS_COLORS,
     ignore_color: Sequence[int] = IGNORE_COLOR,
+    *,
+    target: np.ndarray | None = None,
 ) -> np.ndarray:
+    """Color a label map, honoring the GT ignore region when rendering predictions."""
+    if target is not None and target.shape != mask.shape:
+        raise ValueError(f"GT shape {target.shape} differs from mask shape {mask.shape}")
     colored = np.zeros((*mask.shape, 3), dtype=np.uint8)
-    colored[...] = _parse_color(ignore_color, "ignore_color")
+    ignore_rgb = _parse_color(ignore_color, "ignore_color")
+    colored[...] = ignore_rgb
     for class_index, color in enumerate(class_colors):
         colored[mask == class_index] = color
+    if target is not None:
+        colored[target == 255] = ignore_rgb
     return colored
 
 
@@ -291,7 +305,7 @@ def save_comparison(
         (
             "Prediction",
             Image.fromarray(
-                colorize_mask(prediction, class_colors, ignore_color), mode="RGB"
+                colorize_mask(prediction, class_colors, ignore_color, target=target), mode="RGB"
             ),
         ),
     )
@@ -548,7 +562,7 @@ def main() -> None:
                 sample_id = str(sample_id)
                 Image.fromarray(prediction_cpu[index], mode="L").save(raw_dir / f"{sample_id}.png")
                 Image.fromarray(
-                    colorize_mask(prediction_cpu[index], class_colors, ignore_color),
+                    colorize_mask(prediction_cpu[index], class_colors, ignore_color, target=target_numpy[index]),
                     mode="RGB",
                 ).save(
                     color_dir / f"{sample_id}.png"

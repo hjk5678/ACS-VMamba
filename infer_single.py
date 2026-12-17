@@ -1,4 +1,4 @@
-"""Run ACMMamba inference on one RGB/SAR pair and create a four-panel image."""
+"""Run ACS-VMamba inference on one RGB/SAR pair and create a four-panel image."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from infer import (
     resolve_checkpoint,
     resolve_class_colors,
     resolve_ignore_color,
+    resolve_output_dir,
 )
 from metrics import SegmentationConfusionMatrix
+from project_paths import get_data_root
 
 
 GT_CANDIDATES = ("GT.png", "GT.tif", "GT.tiff", "GT.jpg", "GT.jpeg")
@@ -31,7 +33,7 @@ def parse_args() -> argparse.Namespace:
         description="Infer one paired RGB/SAR sample with an optional GT mask."
     )
     parser.add_argument(
-        "--config", type=Path, default=Path("configs/train_shandong.yaml")
+        "--config", type=Path, required=True
     )
     parser.add_argument(
         "--checkpoint",
@@ -39,7 +41,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Defaults to the best checkpoint derived from the config.",
     )
-    parser.add_argument("--input-dir", type=Path, default=Path("data/test"))
+    parser.add_argument("--input-dir", type=Path, default=get_data_root() / "test")
+    parser.add_argument("--output-dir", type=Path, help="Defaults to outputs/images/<dataset>/single_<timestamp>.")
     parser.add_argument("--rgb-name", default="RGB.jpg")
     parser.add_argument(
         "--modality-b-name",
@@ -55,7 +58,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-prefix",
-        default="shandong",
+        default="sample",
         help="Prefix for the four-panel image, predictions and metrics files.",
     )
     parser.add_argument(
@@ -198,7 +201,7 @@ def save_four_panel(
         (
             "Prediction",
             Image.fromarray(
-                colorize_mask(prediction, class_colors, ignore_color), mode="RGB"
+                colorize_mask(prediction, class_colors, ignore_color, target=target), mode="RGB"
             ),
         ),
     )
@@ -277,10 +280,12 @@ def main() -> None:
     output_name = args.output_name or f"{output_prefix}_4panel_result.png"
     if Path(output_name).name != output_name:
         raise ValueError("output_name must be a filename, not a path.")
-    output_path = input_dir / output_name
-    raw_prediction_path = input_dir / f"{output_prefix}_prediction_raw.png"
-    color_prediction_path = input_dir / f"{output_prefix}_prediction_color.png"
-    metrics_path = input_dir / f"{output_prefix}_single_metrics.json"
+    output_dir = resolve_output_dir(config, "single", args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / output_name
+    raw_prediction_path = output_dir / f"{output_prefix}_prediction_raw.png"
+    color_prediction_path = output_dir / f"{output_prefix}_prediction_color.png"
+    metrics_path = output_dir / f"{output_prefix}_single_metrics.json"
     generated_paths = (
         output_path,
         raw_prediction_path,
@@ -349,7 +354,7 @@ def main() -> None:
         else "SAR"
     )
     Image.fromarray(
-        colorize_mask(prediction, class_colors, ignore_color), mode="RGB"
+        colorize_mask(prediction, class_colors, ignore_color, target=target), mode="RGB"
     ).save(color_prediction_path)
     save_four_panel(
         output_path,
